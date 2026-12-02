@@ -992,22 +992,24 @@ void ChModalAssembly::UpdateStaticCorrectionMode() {
 
 ChMatrixDynamic<> ChModalAssembly::GetCorotationalTransformation(const ChMatrixDynamic<>& H) {
     ProfileScope prof(profile.corotational_transform);
+    // H_out = T * H * T^T, with T = diag(R_F, I3, R_F, I3, ..., I_modal): the translational DOFs of every boundary node
+    // are rotated by R_F, everything else is left unchanged. It is done in two passes (rows, then columns), each made
+    // of few block operations, instead of three small products for each pair of boundary nodes.
+    const unsigned int n_nodes_B = m_num_coords_vel_boundary / 6;
+    const ChMatrix33<> R_F = floating_frame_F.GetRotMat();
+    const ChMatrix33<> R_FT = R_F.transpose();
+
     ChMatrixDynamic<> H_out = H;
-    for (unsigned int r = 0; r < m_num_coords_vel_boundary / 6; ++r)
-        for (unsigned int c = 0; c < m_num_coords_vel_boundary / 6; ++c) {
-            H_out.block<3, 3>(6 * r, 6 * c) = floating_frame_F.GetRotMat() * H.block<3, 3>(6 * r, 6 * c) * floating_frame_F.GetRotMat().transpose();
-            H_out.block<3, 3>(6 * r + 3, 6 * c) = H.block<3, 3>(6 * r + 3, 6 * c) * floating_frame_F.GetRotMat().transpose();
-            H_out.block<3, 3>(6 * r, 6 * c + 3) = floating_frame_F.GetRotMat() * H.block<3, 3>(6 * r, 6 * c + 3);
-        }
 
-    for (unsigned int i_node = 0; i_node < m_num_coords_vel_boundary / 6; ++i_node) {
-        // top-right block
-        H_out.block(6 * i_node, m_num_coords_vel_boundary, 3, m_num_coords_modal) =
-            floating_frame_F.GetRotMat() * H.block(6 * i_node, m_num_coords_vel_boundary, 3, m_num_coords_modal);
+    // left multiplication by T: R_F * (rows of the translational DOFs)
+    for (unsigned int i_node = 0; i_node < n_nodes_B; ++i_node)
+        H_out.middleRows(6 * i_node, 3).noalias() = R_F * H.middleRows(6 * i_node, 3);
 
-        // bottom-left block
-        H_out.block(m_num_coords_vel_boundary, 6 * i_node, m_num_coords_modal, 3) =
-            H.block(m_num_coords_vel_boundary, 6 * i_node, m_num_coords_modal, 3) * floating_frame_F.GetRotMat().transpose();
+    // right multiplication by T^T: (columns of the translational DOFs) * R_F^T
+    ChMatrixDynamic<> col_tmp(H_out.rows(), 3);
+    for (unsigned int i_node = 0; i_node < n_nodes_B; ++i_node) {
+        col_tmp.noalias() = H_out.middleCols(6 * i_node, 3) * R_FT;
+        H_out.middleCols(6 * i_node, 3) = col_tmp;
     }
 
     return H_out;
@@ -1148,16 +1150,36 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
         ChVectorDynamic<> g_loc_alpha(num_coords_vel_bou_mod);
         g_loc_alpha = P_perp_0.transpose() * (K_red * e_locred);
 
-        ChMatrixDynamic<> V_F1;
-        V_F1.setZero(num_coords_vel_bou_mod, 6);
-        ChMatrixDynamic<> V_F2;
-        V_F2.setZero(num_coords_vel_bou_mod, 6);
+        // Geometric stiffness: modal_K += T * [ (-V_F1 + PTKredP * V_F2) * P_F * Q_0 ] * T^T, where T = diag(R_F, I, ...)
+        // is the corotational transformation (see GetCorotationalTransformation).
+        // V_F1 and V_F2 are non-zero only in columns 3..5, with the 3x3 skew blocks in the rows of the boundary nodes, and
+        // P_F = diag(R_F, I3). Therefore:
+        //   X = -V_F1 + PTKredP * V_F2 = [0 | X3],   X3 (n x 3) = sum_i PTKredP(:, 6i:6i+2) * skew(u_i) - skew(g_i)
+        //   X * P_F * Q_0 = X3 * Q_0.bottomRows(3)
+        // so it is a rank-3 update. The transformation T is applied to the thin factors, so that no n x n temporary is
+        // formed and a single GEMM accumulates directly into modal_K.
+        const unsigned int n_nodes_B = m_num_coords_vel_boundary / 6;
+        const ChMatrix33<> R_F = floating_frame_F.GetRotMat();
+        const ChMatrix33<> R_FT = R_F.transpose();
 
-        for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++) {
-            V_F1.block<3, 3>(6 * i_bou, 3) = ChStarMatrix33<>(g_loc_alpha.segment(6 * i_bou, 3));
-            V_F2.block<3, 3>(6 * i_bou, 3) = ChStarMatrix33<>(u_locred.segment(6 * i_bou, 3));
+        ChMatrixDynamic<> X3;
+        X3.setZero(num_coords_vel_bou_mod, 3);
+        for (unsigned int i_bou = 0; i_bou < n_nodes_B; i_bou++) {
+            X3.noalias() += PTKredP.middleCols(6 * i_bou, 3) * ChStarMatrix33<>(ChVector3d(u_locred.segment(6 * i_bou, 3)));
+            X3.block<3, 3>(6 * i_bou, 0) -= ChStarMatrix33<>(ChVector3d(g_loc_alpha.segment(6 * i_bou, 3)));
         }
-        modal_K.noalias() += GetCorotationalTransformation((-V_F1 + PTKredP * V_F2) * P_F * Q_0);
+
+        // left transformation: rows of translational DOFs of boundary nodes are rotated by R_F
+        for (unsigned int i_bou = 0; i_bou < n_nodes_B; i_bou++)
+            X3.block<3, 3>(6 * i_bou, 0) = R_F * X3.block<3, 3>(6 * i_bou, 0);
+
+        // right transformation: columns of translational DOFs of boundary nodes are rotated by R_F^T
+        ChMatrixDynamic<> Q0b_T(3, num_coords_vel_bou_mod);
+        Q0b_T = Q_0.bottomRows(3);
+        for (unsigned int i_bou = 0; i_bou < n_nodes_B; i_bou++)
+            Q0b_T.block<3, 3>(0, 6 * i_bou) = Q_0.block<3, 3>(3, 6 * i_bou) * R_FT;
+
+        modal_K.noalias() += X3 * Q0b_T;
     }
 
     // O_F is block diagonal with the 3x3 skew matrix of the angular velocity in the (6i, 6i) blocks (translational DOFs
