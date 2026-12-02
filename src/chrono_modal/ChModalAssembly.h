@@ -17,7 +17,12 @@
 
 #include <complex>
 #include <iomanip>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "chrono/core/ChTimer.h"
 #include "chrono/physics/ChAssembly.h"
 #include "chrono/solver/ChVariablesGeneric.h"
 
@@ -511,6 +516,7 @@ class ChApiModal ChModalAssembly : public ChAssembly {
         m_timer_matrix_assembly.reset();
         m_timer_setup.reset();
         m_timer_modal_solver_call.reset();
+        profile.Reset();
     }
 
     // SERIALIZATION
@@ -533,6 +539,205 @@ class ChApiModal ChModalAssembly : public ChAssembly {
     /// Implemented as a friend (as opposed to a member function) so classes with a ChModalAssembly member can use ADL
     /// when implementing their own swap.
     friend void swap(ChModalAssembly& first, ChModalAssembly& second);
+
+    // PROFILING / BENCHMARKING
+    //
+    // Wall-clock timers and call counters for the main code sections of the modal assembly.
+    // They are public so that benchmarks can easily grab them, e.g.:
+    //
+    //     modal_assembly->ResetProfile();
+    //     ... run the simulation ...
+    //     modal_assembly->PrintProfile(std::cout);
+    //     double t = modal_assembly->profile.residual_F.GetTimeSeconds();
+    //
+    // NOTES:
+    // - Times are INCLUSIVE: a section that contains other sections (e.g. 'update' contains
+    //   'update_floating_frame', 'residual_F' contains 'residual_F_elastic', etc.) also counts their time.
+    // - Nested/recursive entries of the same section are counted in 'calls' but timed only at the outermost level.
+    // - The overhead of each start/stop is of the order of tens of nanoseconds.
+
+    /// Accumulated time and number of calls for a single code section.
+    struct ProfileItem {
+        ChTimer timer;                 ///< accumulated wall-clock time
+        unsigned long long calls = 0;  ///< number of times the section was entered
+        unsigned int depth = 0;        ///< current nesting level (re-entrancy guard)
+
+        void Enter() {
+            ++calls;
+            if (depth++ == 0)
+                timer.start();
+        }
+        void Exit() {
+            if (depth > 0 && --depth == 0)
+                timer.stop();
+        }
+        void Reset() {
+            timer.reset();
+            calls = 0;
+        }
+
+        /// Total accumulated time [s].
+        double GetTimeSeconds() const { return timer.GetTimeSeconds(); }
+        /// Number of calls.
+        unsigned long long GetCalls() const { return calls; }
+        /// Average time per call [microseconds].
+        double GetMicrosecondsPerCall() const { return calls ? 1e6 * timer.GetTimeSeconds() / double(calls) : 0.0; }
+    };
+
+    /// RAII helper: enters a ProfileItem at construction and exits it at destruction.
+    class ProfileScope {
+      public:
+        explicit ProfileScope(ProfileItem& item) : m_item(item) { m_item.Enter(); }
+        ~ProfileScope() { m_item.Exit(); }
+
+      private:
+        ProfileItem& m_item;
+    };
+
+    /// Collection of all timers and counters of a ChModalAssembly.
+    struct ProfileStats {
+        // ---- Modal reduction phase (executed once, in DoModalReduction) ----
+        ProfileItem red_total;             ///< whole DoModalReduction() (version with M,K,Cq matrices, incl. verbose dumps)
+        ProfileItem red_get_matrices;      ///< GetSubassemblyMatrices() (only when DoModalReduction fetches them)
+        ProfileItem red_local_matrices;    ///< ComputeLocalFullKMCqMatrices(): rotate to frame F and get R
+        ProfileItem red_partition;         ///< PartitionLocalSystemMatrices(): blocks B/I, extended matrices
+        ProfileItem red_eigensolve;        ///< modal eigenvalue solver
+        ProfileItem red_transformation;    ///< ApplyModeAccelerationTransformation() (all of it)
+        ProfileItem red_factorization;     ///< assembly + factorization of K_IIc
+        ProfileItem red_static_modes;      ///< solves for the static modes Psi_S
+        ProfileItem red_dynamic_modes;     ///< solves for the dynamic modes Psi_D (and Herting preparation)
+        ProfileItem red_reduced_matrices;  ///< scaling, Psi assembly, M_red and K_red
+        ProfileItem red_damping;           ///< R_red via the damping model
+        ProfileItem red_projection_init;   ///< first call to ComputeProjectionMatrix() (QR, projectors)
+
+
+        // ---- Time integration phase (executed many times) ----
+        ProfileItem update;                        ///< Update() (any state)
+        ProfileItem update_parent;                 ///< ChAssembly::Update() called from Update()
+        ProfileItem update_internal_state;         ///< UpdateInternalState() (recover internal nodes)
+        ProfileItem update_floating_frame;         ///< UpdateFloatingFrameOfReference() (Newton loop + velocities)
+        ProfileItem ff_constraint_residual;        ///< residual C_F in the Newton loop (includes the 3 items below)
+        ProfileItem ff_newton_solve;               ///< Jacobian build + 6x6 solve + frame increment in the Newton loop
+        ProfileItem ff_velocity;                   ///< recovery of the floating frame velocity
+        ProfileItem update_transformation_matrix;  ///< UpdateTransformationMatrix()
+        ProfileItem compute_projection_matrix;     ///< ComputeProjectionMatrix() (every call)
+        ProfileItem get_local_deformations;        ///< GetLocalDeformations()
+        ProfileItem state_gather;                  ///< IntStateGather()
+        ProfileItem state_scatter;                 ///< IntStateScatter() (includes Update)
+        ProfileItem corotational_transform;        ///< GetCorotationalTransformation() (all calls)
+
+        ProfileItem residual_F;                 ///< IntLoadResidual_F() (all of it)
+        ProfileItem residual_F_parent;          ///< ChAssembly::IntLoadResidual_F() (boundary items)
+        ProfileItem residual_F_elastic;         ///< reduced elastic + damping forces
+        ProfileItem residual_F_quadvel;         ///< quadratic velocity term (inertial)
+        ProfileItem residual_F_internal_loads;  ///< collecting external forces on internal items
+        ProfileItem residual_F_gravity;         ///< automatic gravity on boundary/internal items
+        ProfileItem residual_F_internal_proj;   ///< projection of internal forces on the reduced coordinates
+        ProfileItem static_correction;          ///< UpdateStaticCorrectionMode() (solve)
+
+        ProfileItem residual_Mv;      ///< IntLoadResidual_Mv()
+        ProfileItem lumped_mass;      ///< IntLoadLumpedMass_Md()
+        ProfileItem to_descriptor;    ///< IntToDescriptor()
+        ProfileItem from_descriptor;  ///< IntFromDescriptor()
+
+        ProfileItem load_krm;                ///< LoadKRMMatrices() (all of it, in reduced or full state)
+        ProfileItem krm_global;              ///< ComputeModalKRMmatricesGlobal() (all of it)
+        ProfileItem krm_static_correction;   ///< update of the blocks of M_red,K_red for static correction
+        ProfileItem krm_projection;          ///< P_perp^T * K_red/R_red * P_perp
+        ProfileItem krm_geometric_stiffness; ///< geometric stiffness term of modal_K
+        ProfileItem krm_inertial_damping;    ///< gyroscopic damping term (O_F * M_red) of modal_R
+        ProfileItem krm_nonlinear_inertial;  ///< non-linear inertial terms (only if !SetUseLinearInertialTerm)
+        ProfileItem krm_hblock_assembly;     ///< modal_K*Kf + modal_R*Rf + modal_M*Mf into the KRM block
+
+
+        // ---- Extra counters ----
+        unsigned long long ff_newton_iterations = 0;    ///< total Newton iterations spent on the floating frame F
+        unsigned long long ff_newton_nonconverged = 0;  ///< number of Newton loops that hit the iteration limit
+
+        /// Named list of all the timed items, in a convenient order for printing.
+        std::vector<std::pair<std::string, ProfileItem*>> Items() const {
+            ProfileStats* s = const_cast<ProfileStats*>(this);
+            return {{"red_total", &s->red_total},
+                    {"red_get_matrices", &s->red_get_matrices},
+                    {"red_local_matrices", &s->red_local_matrices},
+                    {"red_partition", &s->red_partition},
+                    {"red_eigensolve", &s->red_eigensolve},
+                    {"red_transformation", &s->red_transformation},
+                    {"red_factorization", &s->red_factorization},
+                    {"red_static_modes", &s->red_static_modes},
+                    {"red_dynamic_modes", &s->red_dynamic_modes},
+                    {"red_reduced_matrices", &s->red_reduced_matrices},
+                    {"red_damping", &s->red_damping},
+                    {"red_projection_init", &s->red_projection_init},
+                    {"update", &s->update},
+                    {"update_parent", &s->update_parent},
+                    {"update_internal_state", &s->update_internal_state},
+                    {"update_floating_frame", &s->update_floating_frame},
+                    {"ff_constraint_residual", &s->ff_constraint_residual},
+                    {"ff_newton_solve", &s->ff_newton_solve},
+                    {"ff_velocity", &s->ff_velocity},
+                    {"update_transformation_matrix", &s->update_transformation_matrix},
+                    {"compute_projection_matrix", &s->compute_projection_matrix},
+                    {"get_local_deformations", &s->get_local_deformations},
+                    {"state_gather", &s->state_gather},
+                    {"state_scatter", &s->state_scatter},
+                    {"corotational_transform", &s->corotational_transform},
+                    {"residual_F", &s->residual_F},
+                    {"residual_F_parent", &s->residual_F_parent},
+                    {"residual_F_elastic", &s->residual_F_elastic},
+                    {"residual_F_quadvel", &s->residual_F_quadvel},
+                    {"residual_F_internal_loads", &s->residual_F_internal_loads},
+                    {"residual_F_gravity", &s->residual_F_gravity},
+                    {"residual_F_internal_proj", &s->residual_F_internal_proj},
+                    {"static_correction", &s->static_correction},
+                    {"residual_Mv", &s->residual_Mv},
+                    {"lumped_mass", &s->lumped_mass},
+                    {"to_descriptor", &s->to_descriptor},
+                    {"from_descriptor", &s->from_descriptor},
+                    {"load_krm", &s->load_krm},
+                    {"krm_global", &s->krm_global},
+                    {"krm_static_correction", &s->krm_static_correction},
+                    {"krm_projection", &s->krm_projection},
+                    {"krm_geometric_stiffness", &s->krm_geometric_stiffness},
+                    {"krm_inertial_damping", &s->krm_inertial_damping},
+                    {"krm_nonlinear_inertial", &s->krm_nonlinear_inertial},
+                    {"krm_hblock_assembly", &s->krm_hblock_assembly}};
+        }
+
+        /// Reset all timers and counters.
+        void Reset() {
+            for (const auto& item : Items())
+                item.second->Reset();
+            ff_newton_iterations = 0;
+            ff_newton_nonconverged = 0;
+        }
+
+        /// Print a table with total time [s], number of calls and average time per call [us], for all the sections
+        /// that were entered at least once.
+        void Print(std::ostream& out) const {
+            out << std::left << std::setw(34) << "ChModalAssembly profile" << std::right << std::setw(14)
+                << "total [s]" << std::setw(14) << "calls" << std::setw(16) << "avg [us/call]" << "\n";
+            for (const auto& item : Items()) {
+                if (item.second->calls == 0)
+                    continue;
+                out << std::left << std::setw(34) << item.first << std::right << std::setw(14) << std::fixed
+                    << std::setprecision(6) << item.second->GetTimeSeconds() << std::setw(14) << item.second->calls
+                    << std::setw(16) << std::setprecision(2) << item.second->GetMicrosecondsPerCall() << "\n";
+            }
+            out << "floating frame Newton iterations: " << ff_newton_iterations
+                << "  (non-converged loops: " << ff_newton_nonconverged << ")\n";
+            out.unsetf(std::ios_base::floatfield);
+        }
+    };
+
+    ProfileStats profile;  ///< timers and counters (public for easy access in benchmarks)
+
+    /// Reset all timers and counters of the profile.
+    void ResetProfile() { profile.Reset(); }
+
+    /// Print the profile table.
+    void PrintProfile(std::ostream& out) const { profile.Print(out); }
+
 
   private:
     /// Set the model as reduced. Cannot go back (from reduced to full state) for now.
@@ -560,6 +765,13 @@ class ChApiModal ChModalAssembly : public ChAssembly {
 
     /// Update the transformation matrices used in the modal method.
     void UpdateTransformationMatrix();
+
+    /// Same as UpdateTransformationMatrix(), but using an already gathered state snapshot x_mod = [qB; eta].
+    void UpdateTransformationMatrix(const ChState& x_mod);
+
+    /// Compute only the local elastic displacement e_locred = [qB^bar; eta] from the state snapshot x_mod = [qB; eta].
+    /// This is the part of GetLocalDeformations() needed by the Newton iteration for the floating frame F.
+    void ComputeLocalElasticDisplacement(const ChState& x_mod, ChVectorDynamic<>& e_locred);
 
     /// Recover the local M, K, Cq matrices, which are required in the modal analysis.
     void ComputeLocalFullKMCqMatrices(ChSparseMatrix& full_M, ChSparseMatrix& full_K, ChSparseMatrix& full_Cq);
@@ -670,6 +882,9 @@ class ChApiModal ChModalAssembly : public ChAssembly {
     ChMatrixDynamic<> P_parallel_0;          ///< parallel projector (constant)
     ChMatrixDynamic<> P_perp_0;              ///< perpendicular projector (constant)
     bool is_projection_initialized = false;  ///< true if the projection matrices are initialized
+
+    ChMatrixDynamic<> m_U0T_M;     ///< cache of U_locred_0^T * M_red (6 x n), used in the Newton iteration for F
+    bool m_U0T_M_valid = false;    ///< false if m_U0T_M must be recomputed (M_red changed or model just loaded)
 
     // rigid-body modes in local frame F
     ChSparseMatrix Uloc_B;  ///< rigid-body modes of the boundary part in the deformed configuration
@@ -787,6 +1002,7 @@ bool ChModalAssembly::ComputeModesExternalData(const ChSparseMatrix& full_M,
     // - Must work with large dimension and sparse matrices only
     // - Must work also in free-free cases, with 6 rigid body modes at 0 frequency.
 
+    ProfileScope prof(profile.red_eigensolve);
     m_timer_modal_solver_call.start();
     modal_solver.Solve(full_K, full_M, full_Cq, m_modal_eigvect, m_modal_eigvals, m_modal_freq);
     m_timer_modal_solver_call.stop();
@@ -801,7 +1017,10 @@ void ChModalAssembly::DoModalReduction(const ChModalSolverUndamped<EigensolverTy
 
     // 1) fetch the full (not reduced) mass and stiffness
     ChSparseMatrix full_K, full_M, full_Cq;
-    GetSubassemblyMatrices(&full_K, nullptr, &full_M, &full_Cq);
+    {
+        ProfileScope prof(profile.red_get_matrices);
+        GetSubassemblyMatrices(&full_K, nullptr, &full_M, &full_Cq);
+    }
 
     // 2) compute modal reduction from full_M, full_K
     this->DoModalReduction(full_M, full_K, full_Cq, modal_solver, damping_model);
@@ -815,6 +1034,8 @@ void ChModalAssembly::DoModalReduction(ChSparseMatrix& full_M,
                                        const ChModalDamping& damping_model) {
     if (m_is_model_reduced)
         return;
+
+    ProfileScope prof_total(profile.red_total);
 
     InitializeItems();
     Setup();
@@ -834,10 +1055,16 @@ void ChModalAssembly::DoModalReduction(ChSparseMatrix& full_M,
 
     // recover the local M,K,Cq (full_M_loc, full_K_loc, full_Cq_loc) matrices
     // through rotating back to the local frame of F
-    ComputeLocalFullKMCqMatrices(full_M, full_K, full_Cq);
+    {
+        ProfileScope prof(profile.red_local_matrices);
+        ComputeLocalFullKMCqMatrices(full_M, full_K, full_Cq);
+    }
 
     // prepare sub-block matrices of M K R
-    PartitionLocalSystemMatrices();
+    {
+        ProfileScope prof(profile.red_partition);
+        PartitionLocalSystemMatrices();
+    }
 
     //// start of modal reduction transformation
     // 1) compute eigenvalue and eigenvectors
@@ -876,7 +1103,10 @@ void ChModalAssembly::DoModalReduction(ChSparseMatrix& full_M,
     UpdateTransformationMatrix();
 
     // 4) do the Mode Acceleration reduction as in Sonneville2021
-    ApplyModeAccelerationTransformation(damping_model);
+    {
+        ProfileScope prof(profile.red_transformation);
+        ApplyModeAccelerationTransformation(damping_model);
+    }
     //// end of modal reduction transformation
 
     // initialize the projection matrices

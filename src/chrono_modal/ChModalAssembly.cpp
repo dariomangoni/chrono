@@ -12,6 +12,7 @@
 // Authors: Alessandro Tasora
 // =============================================================================
 
+#include <algorithm>
 #include <cmath>
 
 #include "chrono_modal/ChModalAssembly.h"
@@ -268,23 +269,75 @@ void ChModalAssembly::UpdateFloatingFrameOfReference() {
     if (!m_is_model_reduced)
         return;
 
+    ProfileScope prof_ff(profile.update_floating_frame);
+
     // when it is in the modal reduced state,
     // update the configuration of the floating frame F using Newton-Raphson iteration
     // to satisfy the constraint equation: C_F = U_loc^T * M * e_loc = 0.
 
-    unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
+    const unsigned int num_coords_pos_bou_mod = m_num_coords_pos_boundary + m_num_coords_modal;
+    const unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
+    const unsigned int n_B = m_num_coords_vel_boundary;
 
-    auto ComputeConstraintResidualF = [&](ChVectorDynamic<>& mConstr_F) {
-        UpdateTransformationMatrix();
+    // The state snapshot does not change during the Newton iterations (only the frame F does): gather it only once.
+    double fooT;
+    ChState x_mod;       // =[qB; eta]
+    ChStateDelta v_mod;  // =[qB_dt; eta_dt]
+    x_mod.setZero(num_coords_pos_bou_mod, nullptr);
+    v_mod.setZero(num_coords_vel_bou_mod, nullptr);
+    IntStateGather(0, x_mod, 0, v_mod, fooT);
+
+    // One-time initialization of the projection matrices (needs the sparse Uloc_B at the current F)
+    if (!is_projection_initialized) {
+        UpdateTransformationMatrix(x_mod);
         ComputeProjectionMatrix();
+        m_U0T_M_valid = false;
+    }
 
-        ChVectorDynamic<> u_locred(num_coords_vel_bou_mod);
-        ChVectorDynamic<> e_locred(num_coords_vel_bou_mod);
-        ChVectorDynamic<> edt_locred(num_coords_vel_bou_mod);
-        GetLocalDeformations(u_locred, e_locred, edt_locred);
+    // U_locred_0^T * M_red is constant (unless M_red changes), so cache it. Rigid-body modes U_locred_0 have non-zero
+    // entries only in the first n_B rows, hence the product is evaluated only for the boundary rows of M_red.
+    if (!m_U0T_M_valid) {
+        ChMatrixDynamic<> U0B = U_locred_0.toDense().topRows(n_B);
+        m_U0T_M = U0B.transpose() * M_red.topRows(n_B);
+        m_U0T_M_valid = true;
+    }
 
-        // the constraint vector C_F to eliminate the redundant DOFs of the floating frame F
-        mConstr_F = U_locred_0.transpose() * M_red * e_locred;  // of size 6*1, expected to be zero
+    // Rigid-body modes of the boundary nodes for the current F, as a small dense matrix (n_B x 6), reused by iterations
+    ChMatrixDynamic<> U_B(n_B, 6);
+
+    // Evaluate the constraint vector C_F = U_locred_0^T * M_red * e_locred, expected to be zero.
+    // Only the rigid-body modes (dense U_B) and the local elastic displacement are needed here, not the sparse
+    // matrices or the velocity-related quantities that GetLocalDeformations() would compute.
+    auto ComputeConstraintResidualF = [&](ChVectorDynamic<>& mConstr_F) {
+        ProfileScope prof_res(profile.ff_constraint_residual);
+
+        // transformation matrix for the floating frame F
+        P_F.setIdentity(6, 6);
+        P_F.topLeftCorner(3, 3) = floating_frame_F.GetRotMat();
+
+        U_B.setZero();
+        const ChQuaternion<> q_F = floating_frame_F.GetRot();
+        const ChVector3d pos_F = floating_frame_F.GetPos();
+        for (unsigned int i_node = 0; i_node < n_B / 6; i_node++) {
+            U_B.block<3, 3>(6 * i_node, 0).setIdentity();
+
+            ChVector3d X_B = q_F.RotateBack(ChVector3d(x_mod.segment(7 * i_node, 3)) - pos_F);
+            // = - tilde(X_B)
+            U_B(6 * i_node, 4) = X_B.z();
+            U_B(6 * i_node, 5) = -X_B.y();
+            U_B(6 * i_node + 1, 3) = -X_B.z();
+            U_B(6 * i_node + 1, 5) = X_B.x();
+            U_B(6 * i_node + 2, 3) = X_B.y();
+            U_B(6 * i_node + 2, 4) = -X_B.x();
+
+            ChQuaternion<> quat_bou = x_mod.segment(7 * i_node + 3, 4);
+            U_B.block<3, 3>(6 * i_node + 3, 3) = ChMatrix33<>(quat_bou.GetConjugate() * q_F);  // RB^T*RF
+        }
+
+        ChVectorDynamic<> e_locred;
+        ComputeLocalElasticDisplacement(x_mod, e_locred);
+
+        mConstr_F = m_U0T_M * e_locred;
     };
 
     if (!m_tol_CF)
@@ -298,39 +351,44 @@ void ChModalAssembly::UpdateFloatingFrameOfReference() {
         ChVectorDynamic<> constr_F(6);
         ComputeConstraintResidualF(constr_F);
 
-        // Jacobian of the constraint vector C_F w.r.t. the floating frame F
-        ChMatrixDynamic<> jac_F(6, 6);
-        jac_F.setZero();
-        jac_F = -U_locred_0.transpose() * M_red * U_locred * P_F.transpose();
+        {
+            ProfileScope prof_solve(profile.ff_newton_solve);
 
-        ChVectorDynamic<> delta_F(6);
-        delta_F = jac_F.colPivHouseholderQr().solve(-constr_F);
+            // Jacobian of the constraint vector C_F w.r.t. the floating frame F:
+            //   jac_F = - U_locred_0^T * M_red * U_locred * P_F^T
+            // U_locred is non-zero only in its first n_B rows (= U_B), so only the n_B x n_B block of M_red is involved
+            // and the product reduces to (6 x n_B) * (n_B x 6) * (6 x 6).
+            Eigen::Matrix<double, 6, 6> jac_F;
+            jac_F.noalias() = -(m_U0T_M.leftCols(n_B) * U_B) * P_F.transpose();
 
-        ChVector3d pos_F = floating_frame_F.GetPos() + delta_F.head(3);
+            const Eigen::Matrix<double, 6, 1> rhs_F = -constr_F;
+            const Eigen::Matrix<double, 6, 1> delta_F = jac_F.colPivHouseholderQr().solve(rhs_F);
 
-        ChQuaternion<> incr_rotF(QNULL);
-        incr_rotF.SetFromRotVec(ChVector3d(delta_F.tail(3)));  // rot.in local basis - as in system wise vectors
-        ChQuaternion<> rot_F = floating_frame_F.GetRot() * incr_rotF;
+            ChVector3d pos_F = floating_frame_F.GetPos() + delta_F.head(3);
 
-        floating_frame_F.SetPos(pos_F);
-        floating_frame_F.SetRot(rot_F);
+            ChQuaternion<> incr_rotF(QNULL);
+            incr_rotF.SetFromRotVec(ChVector3d(delta_F.tail(3)));  // rot.in local basis - as in system wise vectors
+            ChQuaternion<> rot_F = floating_frame_F.GetRot() * incr_rotF;
+
+            floating_frame_F.SetPos(pos_F);
+            floating_frame_F.SetRot(rot_F);
+        }
 
         if (constr_F.norm() < m_tol_CF)
             converged_flag_F = true;
 
         ite_count++;
+        profile.ff_newton_iterations++;
 
-        if (!converged_flag_F && ite_count == NR_limit)
+        if (!converged_flag_F && ite_count == NR_limit) {
+            profile.ff_newton_nonconverged++;
             std::cout << "--->>> Warning: NR iterations to search for F might be divergent..." << std::endl;
+        }
     }
 
-    double fooT;
-    ChState x_mod;
-    ChStateDelta v_mod;
-    x_mod.setZero(m_num_coords_pos, nullptr);
-    v_mod.setZero(m_num_coords_vel, nullptr);
-    IntStateGather(0, x_mod, 0, v_mod, fooT);
+    profile.ff_velocity.Enter();
 
+    // (the state snapshot x_mod, v_mod gathered above is still valid: the Newton iterations only changed F)
     ChVectorDynamic<> v_mod_loc(m_num_coords_vel);
     v_mod_loc.tail(m_num_coords_modal) = v_mod.tail(m_num_coords_modal);
     for (unsigned int i_node = 0; i_node < m_num_coords_vel_boundary / 6; ++i_node) {
@@ -343,6 +401,7 @@ void ChModalAssembly::UpdateFloatingFrameOfReference() {
     vel_F = P_F * (Q_0 * v_mod_loc);
     floating_frame_F.SetPosDt(vel_F.head(3));
     floating_frame_F.SetAngVelLocal(vel_F.tail(3));
+    profile.ff_velocity.Exit();
 
     ComputeConstraintResidualF(m_res_CF);
 
@@ -357,21 +416,52 @@ void ChModalAssembly::UpdateFloatingFrameOfReference() {
     // floating_frame_F_old = floating_frame_F;
 }
 
+void ChModalAssembly::ComputeLocalElasticDisplacement(const ChState& x_mod, ChVectorDynamic<>& e_locred) {
+    // Same as the e_locred computed in GetLocalDeformations(), without the unused u_locred and edt_locred.
+    const unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
+
+    e_locred.setZero(num_coords_vel_bou_mod);
+    e_locred.tail(m_num_coords_modal) = x_mod.segment(m_num_coords_pos_boundary, m_num_coords_modal);
+
+    const ChQuaternion<> q_F = floating_frame_F.GetRot();
+    const ChQuaternion<> q_F0 = floating_frame_F0.GetRot();
+    for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++) {
+        ChVector3d r_B = x_mod.segment(7 * i_bou, 3);
+        ChVector3d r_BF_0 = q_F0.RotateBack((m_full_state_x0.segment(7 * i_bou, 3) - floating_frame_F0.GetPos().eigen()));
+        e_locred.segment(6 * i_bou, 3) = (q_F.RotateBack((r_B - floating_frame_F.GetPos())) - r_BF_0).eigen();
+
+        ChQuaternion<> quat_bou = x_mod.segment(7 * i_bou + 3, 4);
+        ChQuaternion<> quat_bou0 = m_full_state_x0.segment(7 * i_bou + 3, 4);
+        ChQuaternion<> q_delta = quat_bou0.GetConjugate() * q_F0 * q_F.GetConjugate() * quat_bou;
+
+        double delta_rot_angle;
+        ChVector3d delta_rot_dir;
+        q_delta.GetAngleAxis(delta_rot_angle, delta_rot_dir);
+        e_locred.segment(6 * i_bou + 3, 3) = delta_rot_angle * delta_rot_dir.eigen();
+    }
+}
+
 void ChModalAssembly::UpdateTransformationMatrix() {
-    // transformation matrix for the floating frame F
-    P_F.setIdentity(6, 6);
-    P_F.topLeftCorner(3, 3) = floating_frame_F.GetRotMat();
-
-    unsigned int num_coords_pos_bou_mod = m_num_coords_pos_boundary + m_num_coords_modal;
-    unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
-
     // fetch the state snapshot (modal reduced)
+    const unsigned int num_coords_pos_bou_mod = m_num_coords_pos_boundary + m_num_coords_modal;
+    const unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
+
     double fooT;
     ChState x_mod;       // =[qB; eta]
     ChStateDelta v_mod;  // =[qB_dt; eta_dt]
     x_mod.setZero(num_coords_pos_bou_mod, nullptr);
     v_mod.setZero(num_coords_vel_bou_mod, nullptr);
     IntStateGather(0, x_mod, 0, v_mod, fooT);
+
+    UpdateTransformationMatrix(x_mod);
+}
+
+void ChModalAssembly::UpdateTransformationMatrix(const ChState& x_mod) {
+    ProfileScope prof(profile.update_transformation_matrix);
+
+    // transformation matrix for the floating frame F
+    P_F.setIdentity(6, 6);
+    P_F.topLeftCorner(3, 3) = floating_frame_F.GetRotMat();
 
     //  rigid-body modes of boundary bodies and nodes
     Uloc_B.resize(m_num_coords_vel_boundary, 6);
@@ -429,6 +519,8 @@ void ChModalAssembly::UpdateTransformationMatrix() {
 }
 
 void ChModalAssembly::ComputeProjectionMatrix() {
+    ProfileScope prof(profile.compute_projection_matrix);
+
     unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
 
     // Rigid-body modes U_locred in the deformed configuration are used to update the floating frame F
@@ -442,6 +534,7 @@ void ChModalAssembly::ComputeProjectionMatrix() {
     U_locred.makeCompressed();
 
     if (!is_projection_initialized) {
+        ProfileScope prof_init(profile.red_projection_init);
         U_locred_0 = U_locred;
 
         Eigen::ColPivHouseholderQR<ChMatrixDynamic<>> UTMU_solver = (U_locred_0.transpose() * M_red * U_locred_0).colPivHouseholderQr();
@@ -571,6 +664,7 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
     }
 
     // avoid computing K_IIc^{-1}, effectively do n times a linear solve:
+    profile.red_factorization.Enter();
     ChSparseMatrix H_II;
     if (m_num_constr_internal) {
         // K_IIc = [  K_II   Cq_II' ]
@@ -582,6 +676,7 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
         m_solver_invKIIc->GetMatrix() = K_II_loc;
         m_solver_invKIIc->SetupCurrent();
     }
+    profile.red_factorization.Exit();
 
     // 1) Matrix of static modes (constrained, so use K_IIc instead of K_II,
     // the original unconstrained static reduction is: Psi_S = - K_II^{-1} * K_IB.
@@ -592,6 +687,7 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
         Psi_S_LambdaI.setZero(m_num_constr_internal, m_num_coords_vel_boundary);
     // ChMatrixDynamic<> Psi_S_C(m_num_coords_vel_internal + m_num_constr_internal, m_num_coords_vel_boundary);
 
+    profile.red_static_modes.Enter();
     for (unsigned int i = 0; i < m_num_coords_vel_boundary; ++i) {
         ChVectorDynamic<> rhs(m_num_coords_vel_internal + m_num_constr_internal);
         if (m_num_constr_internal)
@@ -608,6 +704,7 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
         if (m_num_constr_internal)
             Psi_S_LambdaI.col(i) = -x.tail(m_num_constr_internal);
     }
+    profile.red_static_modes.Exit();
 
     // 2) Matrix of dynamic modes (V_B and V_I already computed, reuse K_IIc already factored before.
     // the original unconstrained dynamic reduction is:
@@ -621,6 +718,7 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
     // ChMatrixDynamic<> Psi_D_C(m_num_coords_vel_internal + m_num_constr_internal, m_num_coords_modal -
     // m_num_coords_static_correction);
 
+    profile.red_dynamic_modes.Enter();
     if (m_modal_reduction_type == ReductionType::HERTING) {  // for Herting reduction
         // The modal shapes of the first six rigid-body modes solved from the eigensolver might be not accurate,
         // leading to potential numerical instability. Thus, we construct the rigid-body modal shapes directly.
@@ -654,7 +752,9 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
         if (m_num_constr_internal)
             Psi_D_LambdaI.col(i) = -x.tail(m_num_constr_internal);
     }
+    profile.red_dynamic_modes.Exit();
 
+    profile.red_reduced_matrices.Enter();
     ChMatrixDynamic<> M_SS = M_BB_loc + M_BI_loc * Psi_S + Psi_S.transpose() * M_IB_loc + Psi_S.transpose() * M_II_loc * Psi_S;
     ChMatrixDynamic<> M_DD = Psi_D.transpose() * M_II_loc * Psi_D;
 
@@ -778,7 +878,11 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
         K_red.bottomRightCorner(m_num_coords_static_correction, m_num_coords_static_correction) = Psi_Cor.transpose() * K_II_loc * Psi_Cor;
     }
 
+    profile.red_reduced_matrices.Exit();
+    m_U0T_M_valid = false;  // M_red has changed
+
     {
+        ProfileScope prof_damping(profile.red_damping);
         // Initialize the reduced damping matrix
         R_red.setZero(K_red.rows(), K_red.cols());
         // Modal reduction of R damping matrix: compute using user-provided damping model.
@@ -833,6 +937,8 @@ void ChModalAssembly::UpdateStaticCorrectionMode() {
     if (!m_num_coords_static_correction)
         return;
 
+    ProfileScope prof(profile.static_correction);
+
     // Psi_Cor_C = {Psi_Cor; Psi_Cor_LambdaI} = K_IIc^{-1} * {f_loc ; 0}
     Psi_Cor.setZero(m_num_coords_vel_internal, m_num_coords_static_correction);
     if (m_num_constr_internal)
@@ -885,6 +991,7 @@ void ChModalAssembly::UpdateStaticCorrectionMode() {
 }
 
 ChMatrixDynamic<> ChModalAssembly::GetCorotationalTransformation(const ChMatrixDynamic<>& H) {
+    ProfileScope prof(profile.corotational_transform);
     ChMatrixDynamic<> H_out = H;
     for (unsigned int r = 0; r < m_num_coords_vel_boundary / 6; ++r)
         for (unsigned int c = 0; c < m_num_coords_vel_boundary / 6; ++c) {
@@ -930,8 +1037,12 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
     if (!m_is_model_reduced)
         return;
 
+    ProfileScope prof_krm(profile.krm_global);
+
     // Update the reduced M K R matrices, but only for those blocks affected by the static correction mode
     if (m_num_coords_static_correction) {
+        ProfileScope prof_sc(profile.krm_static_correction);
+        m_U0T_M_valid = false;  // M_red is going to change
         // Update the blocks of reduced mass matrix corresponding to the static correction mode
         M_red.block(0, m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_vel_boundary, m_num_coords_static_correction) =
             MBI_PsiST_MII * Psi_Cor;
@@ -953,6 +1064,7 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
     }
 
     if (m_num_coords_static_correction) {
+        ProfileScope prof_sc(profile.krm_static_correction);
         // Update the blocks of reduced stiffness matrix corresponding to the static correction mode
         K_red.block(m_num_coords_vel_boundary, m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_modal - m_num_coords_static_correction,
                     m_num_coords_static_correction) = Psi_D.transpose() * K_II_loc * Psi_Cor;
@@ -997,15 +1109,19 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
     if (Mfactor)
         modal_M = GetCorotationalTransformation(M_red);
 
-    if (m_num_coords_static_correction || !(PTKredP.any()))  // avoid duplicate computing if possible
+    if (m_num_coords_static_correction || !(PTKredP.any())) {  // avoid duplicate computing if possible
+        ProfileScope prof_proj(profile.krm_projection);
         PTKredP = P_perp_0.transpose() * K_red * P_perp_0;
+    }
 
     // material stiffness matrix of reduced modal assembly
     if (Kfactor)
         modal_K = GetCorotationalTransformation(PTKredP);
 
-    if (m_num_coords_static_correction || !(PTRredP.any()))  // avoid duplicate computing if possible
+    if (m_num_coords_static_correction || !(PTRredP.any())) {  // avoid duplicate computing if possible
+        ProfileScope prof_proj(profile.krm_projection);
         PTRredP = P_perp_0.transpose() * R_red * P_perp_0;
+    }
 
     // material damping matrix of the reduced modal assembly
     if (Rfactor)
@@ -1023,6 +1139,7 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
 
     // geometric stiffness matrix of reduced modal assembly
     if (Kfactor) {
+        ProfileScope prof_geo(profile.krm_geometric_stiffness);
         ChVectorDynamic<> u_locred(num_coords_vel_bou_mod);
         ChVectorDynamic<> e_locred(num_coords_vel_bou_mod);
         ChVectorDynamic<> edt_locred(num_coords_vel_bou_mod);
@@ -1043,18 +1160,34 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
         modal_K.noalias() += GetCorotationalTransformation((-V_F1 + PTKredP * V_F2) * P_F * Q_0);
     }
 
-    ChMatrixDynamic<> O_F;
-    O_F.setZero(num_coords_vel_bou_mod, num_coords_vel_bou_mod);
-    for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++)
-        O_F.block<3, 3>(6 * i_bou, 6 * i_bou) = ChStarMatrix33<>(floating_frame_F.GetAngVelLocal());
+    // O_F is block diagonal with the 3x3 skew matrix of the angular velocity in the (6i, 6i) blocks (translational DOFs
+    // of each boundary node) and zero elsewhere. Hence O_F * M_red is non-zero only on the translational rows of the
+    // boundary nodes, and it can be computed block-wise without ever forming the dense O_F (which would cost n^3):
+    //   (O_F * M_red).block(6i, 0, 3, n) = skew(omega_F) * M_red.block(6i, 0, 3, n)
+    profile.krm_inertial_damping.Enter();
+    if (Rfactor) {
+        ChMatrixDynamic<> OF_M;
+        OF_M.setZero(num_coords_vel_bou_mod, num_coords_vel_bou_mod);
+        const ChStarMatrix33<> omega_F_tilde(floating_frame_F.GetAngVelLocal());
+        for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++)
+            OF_M.middleRows(6 * i_bou, 3).noalias() = omega_F_tilde * M_red.middleRows(6 * i_bou, 3);
 
-    // Inertial damping matrix, also known as gyroscopic damping matrix
-    if (Rfactor)
-        modal_R.noalias() += GetCorotationalTransformation(O_F * M_red);
+        // Inertial damping matrix, also known as gyroscopic damping matrix
+        modal_R.noalias() += GetCorotationalTransformation(OF_M);
+    }
+    profile.krm_inertial_damping.Exit();
 
     // Inertial stiffness matrix, is zero
 
     if (!m_use_linear_inertial_term && (Rfactor || Kfactor)) {
+        ProfileScope prof_nonlin(profile.krm_nonlinear_inertial);
+
+        // dense O_F, only needed by this (internal test) branch
+        ChMatrixDynamic<> O_F;
+        O_F.setZero(num_coords_vel_bou_mod, num_coords_vel_bou_mod);
+        for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++)
+            O_F.block<3, 3>(6 * i_bou, 6 * i_bou) = ChStarMatrix33<>(floating_frame_F.GetAngVelLocal());
+
         // For internal test:
         // the below code might cause numerical instabilities
 
@@ -1219,6 +1352,8 @@ void ChModalAssembly::SetupModalData(unsigned int nmodes_reduction) {
 void ChModalAssembly::UpdateInternalState(UpdateFlags update_flags) {
     if (!m_is_model_reduced)
         return;
+
+    ProfileScope prof(profile.update_internal_state);
 
     unsigned int num_coords_pos_bou_int = m_num_coords_pos_boundary + m_num_coords_pos_internal;
     unsigned int num_coords_vel_bou_int = m_num_coords_vel_boundary + m_num_coords_vel_internal;
@@ -1951,7 +2086,12 @@ void ChModalAssembly::Initialize() {
 // Updates all forces (automatic, as children of bodies)
 // Updates all markers (automatic, as children of bodies).
 void ChModalAssembly::Update(double time, UpdateFlags update_flags) {
-    ChAssembly::Update(time, update_flags);
+    ProfileScope prof(profile.update);
+
+    {
+        ProfileScope prof_parent(profile.update_parent);
+        ChAssembly::Update(time, update_flags);
+    }
 
     if (m_is_model_reduced) {
         // If in modal reduced state, the internal parts would not be updated (actually, these could even be
@@ -2008,6 +2148,8 @@ void ChModalAssembly::ForceToRest() {
 void ChModalAssembly::GetLocalDeformations(ChVectorDynamic<>& u_locred, ChVectorDynamic<>& e_locred, ChVectorDynamic<>& edt_locred) {
     if (!m_is_model_reduced)
         return;
+
+    ProfileScope prof(profile.get_local_deformations);
 
     unsigned int num_coords_pos_bou_mod = m_num_coords_pos_boundary + m_num_coords_modal;
     unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
@@ -2086,6 +2228,7 @@ void ChModalAssembly::GetLocalDeformations(ChVectorDynamic<>& u_locred, ChVector
 }
 
 void ChModalAssembly::IntStateGather(const unsigned int off_x, ChState& x, const unsigned int off_v, ChStateDelta& v, double& T) {
+    ProfileScope prof(profile.state_gather);
     ChAssembly::IntStateGather(off_x, x, off_v, v, T);  // parent
 
     unsigned int displ_x = off_x - offset_x;
@@ -2118,6 +2261,7 @@ void ChModalAssembly::IntStateGather(const unsigned int off_x, ChState& x, const
 }
 
 void ChModalAssembly::IntStateScatter(const unsigned int off_x, const ChState& x, const unsigned int off_v, const ChStateDelta& v, const double T, UpdateFlags update_flags) {
+    ProfileScope prof(profile.state_scatter);
     ChAssembly::IntStateScatter(off_x, x, off_v, v, T, update_flags);  // parent
 
     unsigned int displ_x = off_x - offset_x;
@@ -2390,8 +2534,14 @@ void ChModalAssembly::IntStateGetIncrement(const unsigned int off_x, const ChSta
 void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R residual
                                         ChVectorDynamic<>& R,    // result: the R residual, R += c*F
                                         const double c)          // a scaling factor
-{    // parent, takes care of boundary elements
-    ChAssembly::IntLoadResidual_F(off, R, c);
+{
+    ProfileScope prof(profile.residual_F);
+
+    // parent, takes care of boundary elements
+    {
+        ProfileScope prof_parent(profile.residual_F_parent);
+        ChAssembly::IntLoadResidual_F(off, R, c);
+    }
 
     unsigned int displ_v = off - offset_w;
 
@@ -2420,6 +2570,7 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
         unsigned int num_coords_vel_bou_mod = m_num_coords_vel_boundary + m_num_coords_modal;
 
         // 1. add elastic forces from current modal deformations
+        profile.residual_F_elastic.Enter();
         ChVectorDynamic<> u_locred(num_coords_vel_bou_mod);
         ChVectorDynamic<> e_locred(num_coords_vel_bou_mod);
         ChVectorDynamic<> edt_locred(num_coords_vel_bou_mod);
@@ -2434,9 +2585,11 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
         }
         // note: - sign
         R.segment(off, m_num_coords_vel_boundary + m_num_coords_modal) -= c * f_mod;
+        profile.residual_F_elastic.Exit();
 
         // 2. add quadratic velocity term
         {
+            ProfileScope prof_quad(profile.residual_F_quadvel);
             double fooT;
             ChState x_mod;       // =[qB; eta]
             ChStateDelta v_mod;  // =[qB_dt; eta_dt]
@@ -2544,6 +2697,7 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
         // Each internal item loads its own applied loads (without gravity and gyroscopic terms, which are accounted
         // for separately) at its offset relative to the start of the internal coordinates.
         {
+            ProfileScope prof_int(profile.residual_F_internal_loads);
             m_full_forces_internal.setZero(m_num_coords_vel_internal);
             unsigned int offset_internal = offset_w + m_num_coords_vel_boundary;
 
@@ -2612,6 +2766,7 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
 
         // 4. update the gravitational force on the internal bodies and nodes
         if (m_modal_automatic_gravity) {
+            ProfileScope prof_grav(profile.residual_F_gravity);
             ChVectorDynamic<> g_acc_loc;
             g_acc_loc.setZero(m_num_coords_vel_boundary + m_num_coords_vel_internal);
 
@@ -2688,6 +2843,7 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
 
         // 5. add the collected forces of internal items (bodies, nodes) on the generalized coordinates
         if (!m_full_forces_internal.isZero()) {
+            ProfileScope prof_proj(profile.residual_F_internal_proj);
             ChVectorDynamic<> f_loc(m_num_coords_vel_internal);
             for (unsigned int i_node = 0; i_node < m_num_coords_vel_internal / 6; ++i_node) {
                 f_loc.segment(6 * i_node, 3) = floating_frame_F.GetRot().RotateBack(m_full_forces_internal.segment(6 * i_node, 3)).eigen();
@@ -2727,6 +2883,7 @@ void ChModalAssembly::IntLoadResidual_Mv(const unsigned int off,      // offset 
                                          const ChVectorDynamic<>& w,  // the w vector
                                          const double c               // a scaling factor
 ) {
+    ProfileScope prof(profile.residual_Mv);
     if (!m_is_model_reduced) {
         ChAssembly::IntLoadResidual_Mv(off, R, w, c);  // parent
         unsigned int displ_v = off - offset_w;
@@ -2755,6 +2912,7 @@ void ChModalAssembly::IntLoadResidual_Mv(const unsigned int off,      // offset 
 }
 
 void ChModalAssembly::IntLoadLumpedMass_Md(const unsigned int off, ChVectorDynamic<>& Md, double& err, const double c) {
+    ProfileScope prof(profile.lumped_mass);
     unsigned int displ_v = off - offset_w;
 
     if (!m_is_model_reduced) {
@@ -2890,6 +3048,7 @@ void ChModalAssembly::IntToDescriptor(const unsigned int off_v,
                                       const unsigned int off_L,
                                       const ChVectorDynamic<>& L,
                                       const ChVectorDynamic<>& Qc) {
+    ProfileScope prof(profile.to_descriptor);
     ChAssembly::IntToDescriptor(off_v, v, R, off_L, L, Qc);  // parent
 
     unsigned int displ_L = off_L - offset_L;
@@ -2923,6 +3082,7 @@ void ChModalAssembly::IntToDescriptor(const unsigned int off_v,
 }
 
 void ChModalAssembly::IntFromDescriptor(const unsigned int off_v, ChStateDelta& v, const unsigned int off_L, ChVectorDynamic<>& L) {
+    ProfileScope prof(profile.from_descriptor);
     ChAssembly::IntFromDescriptor(off_v, v, off_L, L);  // parent
 
     unsigned int displ_L = off_L - offset_L;
@@ -3049,9 +3209,13 @@ void ChModalAssembly::InjectKRMMatrices(ChSystemDescriptor& descriptor) {
 }
 
 void ChModalAssembly::LoadKRMMatrices(double Kfactor, double Rfactor, double Mfactor) {
+    ProfileScope prof(profile.load_krm);
     if (m_is_model_reduced) {
         ComputeModalKRMmatricesGlobal(Kfactor, Rfactor, Mfactor);
-        modal_Hblock.GetMatrix() = modal_K * Kfactor + modal_R * Rfactor + modal_M * Mfactor;
+        {
+            ProfileScope prof_h(profile.krm_hblock_assembly);
+            modal_Hblock.GetMatrix() = modal_K * Kfactor + modal_R * Rfactor + modal_M * Mfactor;
+        }
     } else {
         ChAssembly::LoadKRMMatrices(Kfactor, Rfactor, Mfactor);  // parent
 
@@ -3199,6 +3363,7 @@ bool ChModalAssembly::LoadReducedModel(ChArchiveIn& archive_in) {
     archive_in >> CHNVP(full_M_loc_ext);
 
     archive_in >> CHNVP(M_red);
+    m_U0T_M_valid = false;
     archive_in >> CHNVP(K_red);
     archive_in >> CHNVP(R_red);
     archive_in >> CHNVP(M_BB_loc);
