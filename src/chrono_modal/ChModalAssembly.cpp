@@ -1201,50 +1201,58 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
 
     // Inertial stiffness matrix, is zero
 
-    if (!m_use_linear_inertial_term && (Rfactor || Kfactor)) {
+    // Note: this non-linear inertial contribution only affects modal_R, so it is skipped if Rfactor is zero.
+    if (!m_use_linear_inertial_term && Rfactor) {
         ProfileScope prof_nonlin(profile.krm_nonlinear_inertial);
-
-        // dense O_F, only needed by this (internal test) branch
-        ChMatrixDynamic<> O_F;
-        O_F.setZero(num_coords_vel_bou_mod, num_coords_vel_bou_mod);
-        for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++)
-            O_F.block<3, 3>(6 * i_bou, 6 * i_bou) = ChStarMatrix33<>(floating_frame_F.GetAngVelLocal());
 
         // For internal test:
         // the below code might cause numerical instabilities
 
-        ChStateDelta a_mod;  // =[qB_dtdt; eta_dtdt]
-        a_mod.setZero(num_coords_vel_bou_mod, nullptr);
-        IntStateGatherAcceleration(0, a_mod);
+        // The original (dense) formulation was:
+        //   modal_R += T( -M_red*O_F + (MVPFQ - MVPFQ^T) + (VrPFQ^T - VrPFQ) )
+        // with MVPFQ = M_red*V*P_F*Q_0 and VrPFQ = V_rmom*P_F*Q_0, T(.) being GetCorotationalTransformation().
+        // V and V_rmom are n x 6 matrices that are non-zero only in columns 3..5 and, there, only in the rows of the
+        // translational DOFs of the boundary nodes, where they contain the 3x3 skew matrices of w_i (the local velocity
+        // of the node) and of momen_i (the local linear momentum of the node), respectively. Moreover, P_F = diag(R_F, I3).
+        // Hence, with Vs and Ws the n x 3 matrices that stack those skew matrices, and Q0b = Q_0.bottomRows(3):
+        //   V*P_F*Q_0 = Vs*Q0b       V_rmom*P_F*Q_0 = Ws*Q0b
+        // and, defining B = M_red*Vs - Ws  (n x 3):
+        //   (MVPFQ - MVPFQ^T) + (VrPFQ^T - VrPFQ) = B*Q0b - Q0b^T*B^T
+        // Also, -M_red*O_F is non-zero only in the columns of the translational DOFs of the boundary nodes:
+        //   (-M_red*O_F).middleCols(6i,3) = -M_red.middleCols(6i,3) * skew(omega_F)
+        // This avoids all the n x n x 6 products and the n x 6 temporaries.
+        const unsigned int n_nodes_B = m_num_coords_vel_boundary / 6;
 
-        ChMatrixDynamic<> V;
-        V.setZero(num_coords_vel_bou_mod, 6);
-        for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++) {
-            V.block<3, 3>(6 * i_bou, 3) = ChStarMatrix33<>(floating_frame_F.GetRot().RotateBack(v_mod.segment(6 * i_bou, 3)));
-        }
-
-        ChVectorDynamic<> v_mod_loc(m_num_coords_vel);
+        // local velocity of the reduced model, and local momentum
+        ChVectorDynamic<> v_mod_loc(num_coords_vel_bou_mod);
         v_mod_loc.tail(m_num_coords_modal) = v_mod.tail(m_num_coords_modal);
-        for (unsigned int i_node = 0; i_node < m_num_coords_vel_boundary / 6; ++i_node) {
+        for (unsigned int i_node = 0; i_node < n_nodes_B; ++i_node) {
             v_mod_loc.segment(6 * i_node, 3) = floating_frame_F.GetRot().RotateBack(v_mod.segment(6 * i_node, 3)).eigen();
             v_mod_loc.segment(6 * i_node + 3, 3) = v_mod.segment(6 * i_node + 3, 3);
         }
-
-        ChMatrixDynamic<> V_rmom;
-        V_rmom.setZero(num_coords_vel_bou_mod, 6);
         ChVectorDynamic<> momen = M_red * v_mod_loc;
-        for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary / 6; i_bou++) {
-            V_rmom.block<3, 3>(6 * i_bou, 3) = ChStarMatrix33<>(momen.segment(6 * i_bou, 3));
-        }
-        ChMatrixDynamic<> MVPFQ = M_red * V * P_F * Q_0;
-        ChMatrixDynamic<> VrPFQ = V_rmom * P_F * Q_0;
 
-        if (Rfactor) {
-            // modal_R.noalias() += P_W * (-M_red * O_F) * P_W.transpose();
-            // modal_R.noalias() += P_W * (MVPFQ - MVPFQ.transpose()) * P_W.transpose();
-            // modal_R.noalias() += P_W * (VrPFQ.transpose() - VrPFQ) * P_W.transpose();
-            modal_R.noalias() += GetCorotationalTransformation(-M_red * O_F + (MVPFQ - MVPFQ.transpose()) + (VrPFQ.transpose() - VrPFQ));
+        // B = M_red*Vs - Ws
+        ChMatrixDynamic<> B;
+        B.setZero(num_coords_vel_bou_mod, 3);
+        for (unsigned int i_bou = 0; i_bou < n_nodes_B; i_bou++) {
+            B.noalias() += M_red.middleCols(6 * i_bou, 3) * ChStarMatrix33<>(floating_frame_F.GetRot().RotateBack(v_mod.segment(6 * i_bou, 3)));
+            B.block<3, 3>(6 * i_bou, 0) -= ChStarMatrix33<>(momen.segment(6 * i_bou, 3));
         }
+
+        // S = -M_red*O_F + B*Q0b - Q0b^T*B^T
+        ChMatrixDynamic<> S;
+        S.setZero(num_coords_vel_bou_mod, num_coords_vel_bou_mod);
+        const ChStarMatrix33<> omega_F_tilde(floating_frame_F.GetAngVelLocal());
+        for (unsigned int i_bou = 0; i_bou < n_nodes_B; i_bou++)
+            S.middleCols(6 * i_bou, 3).noalias() = -M_red.middleCols(6 * i_bou, 3) * omega_F_tilde;
+
+        const auto Q0b = Q_0.bottomRows(3);
+        S.noalias() += B * Q0b;
+        S.noalias() -= Q0b.transpose() * B.transpose();
+
+        // modal_R.noalias() += P_W * S * P_W.transpose();
+        modal_R.noalias() += GetCorotationalTransformation(S);
 
         //{  // Leading to divergence. DO NOT use it.
         //    ChMatrixDynamic<> O_B;
@@ -2633,31 +2641,22 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
             // g_quadvel = mat_OF * v_mod;
             ///// ORIGINAL IMPLEMENTATION END /////
 
-            ChVectorDynamic<> g_quadvel(num_coords_vel_bou_mod);
-            g_quadvel = v_mod;
+            const unsigned int n_nodes_B = m_num_coords_vel_boundary / 6;
 
-            for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary; i_bou += 6) {
-                g_quadvel.segment(i_bou, Eigen::fix<3>) = floating_frame_F.GetRotMat().transpose() * v_mod.segment(i_bou, Eigen::fix<3>);
+            // v_mod with the translational velocities of the boundary nodes expressed in the local frame F
+            const ChVectorDynamic<> v_loc = TransformAbsToCorotational(v_mod);
+
+            // g_quadvel is non-zero only in the translational rows of the boundary nodes: all the other entries
+            // (rotational rows of the boundary nodes, and the modal rows) are zero. Hence, of the product M_red*v_loc
+            // only the rows of the translational DOFs of the boundary nodes are needed.
+            ChVectorDynamic<> g_quadvel;
+            g_quadvel.setZero(num_coords_vel_bou_mod);
+
+            const auto omega_F = ChStarMatrix33<>(floating_frame_F.GetAngVelLocal());
+            for (unsigned int i_bou = 0; i_bou < n_nodes_B; ++i_bou) {
+                const Eigen::Vector3d Mv = M_red.middleRows(6 * i_bou, 3) * v_loc;
+                g_quadvel.segment(6 * i_bou, 3) = floating_frame_F.GetRotMat() * (omega_F * Mv);
             }
-
-            // g_quadvel will end up having 'm_num_coords_modal' zeros at the tail of the vector;
-            // So we might avoid computing the last m_num_coords_modal rows of M_red*g_quadvel.
-            // We might be tempted to do: g_quadvel.head(m_num_coords_vel_boundary) = M_red.topRows(m_num_coords_vel_boundary) * g_quadvel;
-            // but that would be wrong because g_quadvel will be written on the left side while being read at right side;
-            // Eigen might create a temporary on-the-fly but it is better to not rely on this automatic behaviour and do:
-            // ChVectorDynamic<> g_quadvel_head_b = g_quadvel.head(m_num_coords_vel_boundary);
-            // g_quadvel.head(m_num_coords_vel_boundary).noalias() = M_red.topRows(m_num_coords_vel_boundary) * g_quadvel_head_b;
-            // This might be significantly better if m_num_coords_vel_boundary<<num_coords_vel_bou_mod.
-            // Need to make benchmarks.
-            g_quadvel = M_red * g_quadvel;
-
-            auto omega_F = ChStarMatrix33<>(floating_frame_F.GetAngVelLocal());
-            for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary; i_bou += 6) {
-                g_quadvel.segment(i_bou, 3) = floating_frame_F.GetRotMat() * (omega_F * g_quadvel.segment(i_bou, 3));
-                g_quadvel.segment(i_bou + 3, 3).setZero();
-            }
-
-            g_quadvel.bottomRows(m_num_coords_modal).setZero();
 
             if (!m_use_linear_inertial_term) {
                 // ORIGINAL IMPLEMENTATION
@@ -2672,28 +2671,36 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
 
                 // FAST IMPLEMENTATION
 
-                ChVectorDynamic<> g_nonlinA = TransformAbsToCorotational(v_mod);
-                g_nonlinA = Q_0 * g_nonlinA;
-                g_nonlinA = P_F * g_nonlinA;
-                ChVectorDynamic<> g_nonlinA_temp(num_coords_vel_bou_mod);
-                g_nonlinA_temp.setZero();
-                ChVectorN<double, 3> g_nonlinA_tail = g_nonlinA.tail(3);
-                for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary; i_bou += 6) {
-                    g_nonlinA_temp.segment(i_bou, 3) = (floating_frame_F.GetRotMat().transpose() * v_mod.segment(i_bou, 3)).cross(g_nonlinA_tail);
+                // Same as the original expressions, but exploiting that the vectors that are multiplied by M_red
+                // (or by its transpose) are non-zero (or are used only) in the translational DOFs of the boundary
+                // nodes, so only the corresponding columns (or rows) of M_red are involved.
+
+                // term A:  M_red * [ (R_F^T v_i) x tail(P_F*Q_0*v_loc) ]_i   (rotated back to the absolute frame)
+                ChVectorDynamic<> h_A = Q_0 * v_loc;
+                h_A = P_F * h_A;
+                const Eigen::Vector3d h_A_tail = h_A.tail(3);
+
+                ChVectorDynamic<> g_nonlinA;
+                g_nonlinA.setZero(num_coords_vel_bou_mod);
+                for (unsigned int i_bou = 0; i_bou < n_nodes_B; ++i_bou) {
+                    const Eigen::Vector3d vi = v_loc.segment(6 * i_bou, 3);  // = R_F^T * v_mod.segment(6*i_bou, 3)
+                    const Eigen::Vector3d tmp = vi.cross(h_A_tail);
+                    g_nonlinA.noalias() += M_red.middleCols(6 * i_bou, 3) * tmp;
                 }
-                g_nonlinA = M_red * g_nonlinA_temp;
                 g_nonlinA = TransformCorotationalToAbs(g_nonlinA);
 
-                ChVectorDynamic<> g_nonlinB = TransformAbsToCorotational(v_mod);
-                g_nonlinB = M_red.transpose() * g_nonlinB;
-                ChVectorDynamic<> g_nonlinB_temp(6);
-                g_nonlinB_temp.setZero();
-                for (unsigned int i_bou = 0; i_bou < m_num_coords_vel_boundary; i_bou += 6) {
-                    ChVectorN<double, 3> g_nonlinB_p = g_nonlinB.segment(i_bou, 3);
-                    g_nonlinB_temp.tail(3) += g_nonlinB_p.cross(floating_frame_F.GetRotMat().transpose() * v_mod.segment(i_bou, 3));
+                // term B:  Q_0^T * P_F^T * [0; sum_i (M_red^T v_loc)_i x (R_F^T v_i)]   (rotated to the absolute frame)
+                Eigen::Vector3d acc_B = Eigen::Vector3d::Zero();
+                for (unsigned int i_bou = 0; i_bou < n_nodes_B; ++i_bou) {
+                    const Eigen::Vector3d p = M_red.middleCols(6 * i_bou, 3).transpose() * v_loc;
+                    const Eigen::Vector3d vi = v_loc.segment(6 * i_bou, 3);
+                    acc_B += p.cross(vi);
                 }
-                g_nonlinB = P_F.transpose() * g_nonlinB_temp;
-                g_nonlinB = Q_0.transpose() * g_nonlinB;
+                ChVectorDynamic<> t6_B;
+                t6_B.setZero(6);
+                t6_B.tail(3) = acc_B;
+                ChVectorDynamic<> t6_B_PF = P_F.transpose() * t6_B;
+                ChVectorDynamic<> g_nonlinB = Q_0.transpose() * t6_B_PF;
                 g_nonlinB = TransformCorotationalToAbs(g_nonlinB);
 
                 ChVectorDynamic<> g_nonlin = g_nonlinA - g_nonlinB;
