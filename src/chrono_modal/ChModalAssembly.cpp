@@ -582,6 +582,8 @@ void ChModalAssembly::ComputeLocalFullKMCqMatrices(ChSparseMatrix& full_M, ChSpa
     full_K_loc.makeCompressed();
     full_Cq_loc.makeCompressed();
 
+    m_gravity_G_valid = false;  // full_M_loc changed
+
     // temporarily retrieve the original local damping matrix
     // todo: develop a more reasonable modal damping model, and remove below code
     ChSparseMatrix full_R;
@@ -880,6 +882,10 @@ void ChModalAssembly::ApplyModeAccelerationTransformation(const ChModalDamping& 
 
     profile.red_reduced_matrices.Exit();
     m_U0T_M_valid = false;  // M_red has changed
+    m_PTKredP_valid = false;  // K_red has changed
+    m_PTRredP_valid = false;  // R_red is going to change
+    m_static_correction_dirty = false;
+    m_f_loc_last.resize(0);
 
     {
         ProfileScope prof_damping(profile.red_damping);
@@ -939,21 +945,22 @@ void ChModalAssembly::UpdateStaticCorrectionMode() {
 
     ProfileScope prof(profile.static_correction);
 
-    // Psi_Cor_C = {Psi_Cor; Psi_Cor_LambdaI} = K_IIc^{-1} * {f_loc ; 0}
-    Psi_Cor.setZero(m_num_coords_vel_internal, m_num_coords_static_correction);
-    if (m_num_constr_internal)
-        Psi_Cor_LambdaI.setZero(m_num_constr_internal, m_num_coords_static_correction);
-    // ChMatrixDynamic<> Psi_Cor_C(m_num_coords_vel_internal + m_num_constr_internal,
-    // m_num_coords_static_correction);
-
     ChVectorDynamic<> f_loc(m_num_coords_vel_internal);
-    // f_loc.setOnes();//initialization
+    f_loc.setZero();
     if (!m_full_forces_internal.isZero()) {
         for (unsigned int i_node = 0; i_node < m_num_coords_vel_internal / 6; ++i_node) {
             f_loc.segment(6 * i_node, 3) = floating_frame_F.GetRot().RotateBack(m_full_forces_internal.segment(6 * i_node, 3)).eigen();
             f_loc.segment(6 * i_node + 3, 3) = m_full_forces_internal.segment(6 * i_node + 3, 3);
         }
     }
+
+    // If the local forces did not change (within the tolerance) since the last solve, Psi_Cor is still valid: skip the
+    // linear solve. With the default tolerance (0) this happens only if the forces are exactly the same.
+    if (m_f_loc_last.size() == f_loc.size() && (f_loc - m_f_loc_last).norm() <= m_static_correction_rel_tol * m_f_loc_last.norm())
+        return;
+    m_f_loc_last = f_loc;
+    m_static_correction_dirty = true;  // Psi_Cor is going to change, so the related blocks of M_red, K_red must be updated
+
     // else {
     //    // todo:
     //    // When the external forces imposed on the internal nodes disappear suddenly, or change too fast,
@@ -1035,6 +1042,96 @@ ChVectorDynamic<> ChModalAssembly::TransformAbsToCorotational(const ChVectorDyna
     return v_F;
 }
 
+void ChModalAssembly::ComputePerpProjection(const ChMatrixDynamic<>& A, ChMatrixDynamic<>& PTAP) const {
+    if (!is_projection_initialized) {
+        PTAP = P_perp_0.transpose() * A * P_perp_0;
+        return;
+    }
+
+    // P_perp_0 = I - U*Q  (U = U_locred_0, n x 6, and Q = Q_0, 6 x n), hence
+    //   P^T A P = A - (A U) Q - Q^T (U^T A) + Q^T (U^T A U) Q
+    // which requires only products with thin (n x 6) matrices.
+    const ChMatrixDynamic<> U = U_locred_0.toDense();
+    const ChMatrixDynamic<> AU = A * U;
+    const ChMatrixDynamic<> UTA = U.transpose() * A;
+    const Eigen::Matrix<double, 6, 6> UTAU = U.transpose() * AU;
+    const ChMatrixDynamic<> Qt = Q_0.transpose();
+
+    PTAP = A;
+    PTAP.noalias() -= AU * Q_0;
+    PTAP.noalias() -= Qt * UTA;
+    PTAP.noalias() += Qt * (UTAU * Q_0);
+}
+
+void ChModalAssembly::ComputeGravityLoadMatrix() {
+    // The gravity forces in the local frame F are f = full_M_loc * g_acc_loc, where g_acc_loc contains the gravitational
+    // acceleration (in the local frame) in the translational DOFs of all boundary and internal bodies and nodes.
+    // This is linear in the local gravity vector, so we compute once the matrix G = full_M_loc * E (n x 3), with E the
+    // matrix that places the three components of the local gravity in those DOFs. In this way, at each residual
+    // evaluation f = G * g_loc, with no need to scan all bodies and nodes and to multiply by the sparse mass matrix.
+    const unsigned int n = m_num_coords_vel_boundary + m_num_coords_vel_internal;
+    m_gravity_G.setZero(n, 3);
+
+    for (int k = 0; k < 3; ++k) {
+        Eigen::Vector3d gloc = Eigen::Vector3d::Zero();
+        gloc(k) = 1.0;
+
+        ChVectorDynamic<> g_acc_loc;
+        g_acc_loc.setZero(n);
+
+        unsigned int offset_loc = 0;
+        // boundary bodies
+        for (unsigned int ip = 0; ip < bodylist.size(); ++ip) {
+            if (!bodylist[ip]->IsActive())
+                continue;
+            g_acc_loc.segment(offset_loc, 3) = gloc;
+            offset_loc += bodylist[ip]->GetNumCoordsVelLevel();
+        }
+        // internal bodies
+        for (unsigned int ip = 0; ip < internal_bodylist.size(); ++ip) {
+            if (!internal_bodylist[ip]->IsActive())
+                continue;
+            g_acc_loc.segment(offset_loc, 3) = gloc;
+            offset_loc += internal_bodylist[ip]->GetNumCoordsVelLevel();
+        }
+#ifdef CHRONO_FEA
+        // boundary nodes
+        for (unsigned int ip = 0; ip < meshlist.size(); ++ip) {
+            for (auto& node : meshlist[ip]->GetNodes()) {
+                if (node->IsFixed())
+                    continue;
+                if (auto xyz = std::dynamic_pointer_cast<ChNodeFEAxyz>(node)) {
+                    g_acc_loc.segment(offset_loc, xyz->GetNumCoordsVelLevel()) = gloc;
+                    offset_loc += xyz->GetNumCoordsVelLevel();
+                }
+                if (auto xyzrot = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node)) {
+                    g_acc_loc.segment(offset_loc, 3) = gloc;
+                    offset_loc += xyzrot->GetNumCoordsVelLevel();
+                }
+            }
+        }
+        // internal nodes
+        for (unsigned int ip = 0; ip < internal_meshlist.size(); ++ip) {
+            for (auto& node : internal_meshlist[ip]->GetNodes()) {
+                if (node->IsFixed())
+                    continue;
+                if (auto xyz = std::dynamic_pointer_cast<ChNodeFEAxyz>(node)) {
+                    g_acc_loc.segment(offset_loc, xyz->GetNumCoordsVelLevel()) = gloc;
+                    offset_loc += xyz->GetNumCoordsVelLevel();
+                }
+                if (auto xyzrot = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node)) {
+                    g_acc_loc.segment(offset_loc, 3) = gloc;
+                    offset_loc += xyzrot->GetNumCoordsVelLevel();
+                }
+            }
+        }
+#endif
+        m_gravity_G.col(k) = full_M_loc * g_acc_loc;
+    }
+
+    m_gravity_G_valid = true;
+}
+
 void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfactor, double Mfactor) {
     if (!m_is_model_reduced)
         return;
@@ -1042,14 +1139,27 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
     ProfileScope prof_krm(profile.krm_global);
 
     // Update the reduced M K R matrices, but only for those blocks affected by the static correction mode
-    if (m_num_coords_static_correction) {
+    // The blocks affected by the static correction mode depend only on Psi_Cor, that changes only when
+    // UpdateStaticCorrectionMode() is called (it sets m_static_correction_dirty). Hence, do not recompute them if
+    // Psi_Cor is unchanged.
+    const bool update_static_blocks = m_num_coords_static_correction && m_static_correction_dirty;
+
+    // Sparse*vector products are done first, so that the products with Psi_D^T are thin (n_modal x n_I)*(n_I x 1).
+    ChMatrixDynamic<> MII_Cor;
+    ChMatrixDynamic<> KII_Cor;
+    if (update_static_blocks) {
+        MII_Cor = M_II_loc * Psi_Cor;
+        KII_Cor = K_II_loc * Psi_Cor;
+    }
+
+    if (update_static_blocks) {
         ProfileScope prof_sc(profile.krm_static_correction);
         m_U0T_M_valid = false;  // M_red is going to change
         // Update the blocks of reduced mass matrix corresponding to the static correction mode
         M_red.block(0, m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_vel_boundary, m_num_coords_static_correction) =
             MBI_PsiST_MII * Psi_Cor;
         M_red.block(m_num_coords_vel_boundary, m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_modal - m_num_coords_static_correction,
-                    m_num_coords_static_correction) = Psi_D.transpose() * M_II_loc * Psi_Cor;
+                    m_num_coords_static_correction) = Psi_D.transpose() * MII_Cor;
 
         M_red.block(m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, 0, m_num_coords_static_correction, m_num_coords_vel_boundary) =
             M_red.block(0, m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_vel_boundary, m_num_coords_static_correction)
@@ -1062,14 +1172,14 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
                        m_num_coords_modal - m_num_coords_static_correction, m_num_coords_static_correction)
                 .transpose();  // symmetric block
 
-        M_red.bottomRightCorner(m_num_coords_static_correction, m_num_coords_static_correction) = Psi_Cor.transpose() * M_II_loc * Psi_Cor;
+        M_red.bottomRightCorner(m_num_coords_static_correction, m_num_coords_static_correction) = Psi_Cor.transpose() * MII_Cor;
     }
 
-    if (m_num_coords_static_correction) {
+    if (update_static_blocks) {
         ProfileScope prof_sc(profile.krm_static_correction);
         // Update the blocks of reduced stiffness matrix corresponding to the static correction mode
         K_red.block(m_num_coords_vel_boundary, m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_modal - m_num_coords_static_correction,
-                    m_num_coords_static_correction) = Psi_D.transpose() * K_II_loc * Psi_Cor;
+                    m_num_coords_static_correction) = Psi_D.transpose() * KII_Cor;
 
         K_red.block(m_num_coords_vel_boundary + m_num_coords_modal - m_num_coords_static_correction, m_num_coords_vel_boundary, m_num_coords_static_correction,
                     m_num_coords_modal - m_num_coords_static_correction) =
@@ -1078,7 +1188,10 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
                        m_num_coords_modal - m_num_coords_static_correction, m_num_coords_static_correction)
                 .transpose();  // symmetric block
 
-        K_red.bottomRightCorner(m_num_coords_static_correction, m_num_coords_static_correction) = Psi_Cor.transpose() * K_II_loc * Psi_Cor;
+        K_red.bottomRightCorner(m_num_coords_static_correction, m_num_coords_static_correction) = Psi_Cor.transpose() * KII_Cor;
+
+        m_PTKredP_valid = false;  // K_red has changed
+        m_static_correction_dirty = false;
     }
 
     // Since we might do not have the information of R_II_loc, we have to neglect the effect of the static correction
@@ -1111,18 +1224,20 @@ void ChModalAssembly::ComputeModalKRMmatricesGlobal(double Kfactor, double Rfact
     if (Mfactor)
         modal_M = GetCorotationalTransformation(M_red);
 
-    if (m_num_coords_static_correction || !(PTKredP.any())) {  // avoid duplicate computing if possible
+    if (!m_PTKredP_valid) {  // recompute only if K_red changed
         ProfileScope prof_proj(profile.krm_projection);
-        PTKredP = P_perp_0.transpose() * K_red * P_perp_0;
+        ComputePerpProjection(K_red, PTKredP);
+        m_PTKredP_valid = true;
     }
 
     // material stiffness matrix of reduced modal assembly
     if (Kfactor)
         modal_K = GetCorotationalTransformation(PTKredP);
 
-    if (m_num_coords_static_correction || !(PTRredP.any())) {  // avoid duplicate computing if possible
+    if (!m_PTRredP_valid) {  // R_red never changes after the reduction (static correction does not affect it)
         ProfileScope prof_proj(profile.krm_projection);
-        PTRredP = P_perp_0.transpose() * R_red * P_perp_0;
+        ComputePerpProjection(R_red, PTRredP);
+        m_PTRredP_valid = true;
     }
 
     // material damping matrix of the reduced modal assembly
@@ -1463,6 +1578,8 @@ void ChModalAssembly::UpdateInternalState(UpdateFlags update_flags) {
         }
         assembly_v_new.segment(m_num_coords_vel_boundary, m_num_coords_vel_internal) += vpar_int_static;
     }
+
+    ProfileScope prof_scatter(profile.update_internal_scatter);
 
     bool needs_temporary_bou_int = m_is_model_reduced;
     if (needs_temporary_bou_int)
@@ -2126,7 +2243,7 @@ void ChModalAssembly::Update(double time, UpdateFlags update_flags) {
     if (m_is_model_reduced) {
         // If in modal reduced state, the internal parts would not be updated (actually, these could even be
         // removed) However one still might want to see the internal nodes "moving" during animations.
-        if (m_internal_nodes_update)
+        if (m_internal_nodes_update && !m_internal_nodes_on_demand)
             UpdateInternalState(update_flags);
 
         // always update the floating frame F if possible, to improve the numerical accuracy and stability
@@ -2796,61 +2913,16 @@ void ChModalAssembly::IntLoadResidual_F(const unsigned int off,  // offset in R 
         // 4. update the gravitational force on the internal bodies and nodes
         if (m_modal_automatic_gravity) {
             ProfileScope prof_grav(profile.residual_F_gravity);
-            ChVectorDynamic<> g_acc_loc;
-            g_acc_loc.setZero(m_num_coords_vel_boundary + m_num_coords_vel_internal);
 
-            unsigned int offset_loc = 0;
-            Eigen::Vector3d gloc = floating_frame_F.GetRot().RotateBack(GetSystem()->GetGravitationalAcceleration()).eigen();
-            // boundary bodies
-            for (unsigned int ip = 0; ip < bodylist.size(); ++ip) {
-                if (!bodylist[ip]->IsActive())
-                    continue;
-                g_acc_loc.segment(offset_loc, 3) = gloc;
-                offset_loc += bodylist[ip]->GetNumCoordsVelLevel();
-            }
-            // internal bodies
-            for (unsigned int ip = 0; ip < internal_bodylist.size(); ++ip) {
-                if (!internal_bodylist[ip]->IsActive())
-                    continue;
-                g_acc_loc.segment(offset_loc, 3) = gloc;
-                offset_loc += internal_bodylist[ip]->GetNumCoordsVelLevel();
-            }
-#ifdef CHRONO_FEA
-            // boundary nodes
-            for (unsigned int ip = 0; ip < meshlist.size(); ++ip) {
-                for (auto& node : meshlist[ip]->GetNodes()) {
-                    if (node->IsFixed())
-                        continue;
-                    if (auto xyz = std::dynamic_pointer_cast<ChNodeFEAxyz>(node)) {
-                        g_acc_loc.segment(offset_loc, xyz->GetNumCoordsVelLevel()) = gloc;
-                        offset_loc += xyz->GetNumCoordsVelLevel();
-                    }
-                    if (auto xyzrot = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node)) {
-                        g_acc_loc.segment(offset_loc, 3) = gloc;
-                        offset_loc += xyzrot->GetNumCoordsVelLevel();
-                    }
-                }
-            }
-            // internal nodes
-            for (unsigned int ip = 0; ip < internal_meshlist.size(); ++ip) {
-                for (auto& node : internal_meshlist[ip]->GetNodes()) {
-                    if (node->IsFixed())
-                        continue;
-                    if (auto xyz = std::dynamic_pointer_cast<ChNodeFEAxyz>(node)) {
-                        g_acc_loc.segment(offset_loc, xyz->GetNumCoordsVelLevel()) = gloc;
-                        offset_loc += xyz->GetNumCoordsVelLevel();
-                    }
-                    if (auto xyzrot = std::dynamic_pointer_cast<ChNodeFEAxyzrot>(node)) {
-                        g_acc_loc.segment(offset_loc, 3) = gloc;
-                        offset_loc += xyzrot->GetNumCoordsVelLevel();
-                    }
-                }
-            }
-#endif
+            // The gravity forces are linear in the gravity vector expressed in the local frame F: use the cached matrix
+            if (!m_gravity_G_valid)
+                ComputeGravityLoadMatrix();
+            const Eigen::Vector3d gloc = floating_frame_F.GetRot().RotateBack(GetSystem()->GetGravitationalAcceleration()).eigen();
+
             // gravitational forces for all boundary and internal items
             ChVectorDynamic<> f_gravity;
             f_gravity.setZero(m_num_coords_vel_boundary + m_num_coords_vel_internal);
-            ChVectorDynamic<> f_gravity_loc = full_M_loc * g_acc_loc;
+            ChVectorDynamic<> f_gravity_loc = m_gravity_G * gloc;
             for (unsigned int i_node = 0; i_node < f_gravity.size() / 6; ++i_node) {
                 f_gravity.segment(6 * i_node, 3) = floating_frame_F.GetRot().Rotate(f_gravity_loc.segment(6 * i_node, 3)).eigen();
             }
@@ -3393,6 +3465,11 @@ bool ChModalAssembly::LoadReducedModel(ChArchiveIn& archive_in) {
 
     archive_in >> CHNVP(M_red);
     m_U0T_M_valid = false;
+    m_PTKredP_valid = false;
+    m_PTRredP_valid = false;
+    m_gravity_G_valid = false;
+    m_static_correction_dirty = false;
+    m_f_loc_last.resize(0);
     archive_in >> CHNVP(K_red);
     archive_in >> CHNVP(R_red);
     archive_in >> CHNVP(M_BB_loc);

@@ -189,6 +189,19 @@ class ChApiModal ChModalAssembly : public ChAssembly {
     /// SetUseStaticCorrection).
     void SetInternalNodesUpdate(bool flag);
 
+    /// Optimization flag, only meaningful if the internal nodes update is enabled (see SetInternalNodesUpdate).
+    /// By default (false), the internal nodes are updated at every call to Update(), i.e. several times per time step,
+    /// and this costs about as much as updating the full model (all the internal elements are updated).
+    /// If set to true, Update() does not update the internal nodes any more: call UpdateInternalState() explicitly
+    /// whenever the state of the internal nodes is needed (output, visualization, stress recovery, ...).
+    /// NOTE: in this mode the internal items keep a stale state between calls to UpdateInternalState(). The dynamics of
+    /// the reduced assembly is not affected, unless the loads applied on the internal items depend on the state of
+    /// those items (e.g. forces expressed in the local frame of an internal body): in such case, do not use this mode.
+    void SetInternalNodesUpdateOnDemand(bool flag) { m_internal_nodes_on_demand = flag; }
+
+    /// Return true if the update of the internal nodes is done only on demand (see SetInternalNodesUpdateOnDemand).
+    bool GetInternalNodesUpdateOnDemand() const { return m_internal_nodes_on_demand; }
+
     /// If true, this modal assembly will automatically add a gravity load
     /// to all contained boundary and internal bodies/nodes (that support gravity) in the modal reduced state using the
     /// gravitational acceleration from the ChSystem.
@@ -427,6 +440,13 @@ class ChApiModal ChModalAssembly : public ChAssembly {
     /// Mark this assembly and all its items, including the internal ones, as not initialized.
     virtual void ResetInitialization() override;
 
+    /// Set the relative tolerance on the change of the forces applied on the internal items, below which the static
+    /// correction mode is not recomputed (default: 0, i.e. recompute unless the forces are exactly the same).
+    /// A small positive value (e.g. 1e-6) saves a linear solve and the update of the reduced matrices at each
+    /// iteration, when the external forces on the internal items are slowly varying, at the price of a small
+    /// error in the static correction mode.
+    void SetStaticCorrectionTolerance(double rel_tol) { m_static_correction_rel_tol = rel_tol; }
+
     /// Return true if this assembly and all its items support checkpointing of their internal state.
     /// A reduced modal assembly does not: its floating frame and modal data are not saved.
     virtual bool SupportsCheckpoint() const override;
@@ -615,6 +635,7 @@ class ChApiModal ChModalAssembly : public ChAssembly {
         ProfileItem update;                        ///< Update() (any state)
         ProfileItem update_parent;                 ///< ChAssembly::Update() called from Update()
         ProfileItem update_internal_state;         ///< UpdateInternalState() (recover internal nodes)
+        ProfileItem update_internal_scatter;       ///< scatter of the recovered state to the internal items (in the above)
         ProfileItem update_floating_frame;         ///< UpdateFloatingFrameOfReference() (Newton loop + velocities)
         ProfileItem ff_constraint_residual;        ///< residual C_F in the Newton loop (includes the 3 items below)
         ProfileItem ff_newton_solve;               ///< Jacobian build + 6x6 solve + frame increment in the Newton loop
@@ -672,6 +693,7 @@ class ChApiModal ChModalAssembly : public ChAssembly {
                     {"update", &s->update},
                     {"update_parent", &s->update_parent},
                     {"update_internal_state", &s->update_internal_state},
+                    {"update_internal_scatter", &s->update_internal_scatter},
                     {"update_floating_frame", &s->update_floating_frame},
                     {"ff_constraint_residual", &s->ff_constraint_residual},
                     {"ff_newton_solve", &s->ff_newton_solve},
@@ -782,6 +804,14 @@ class ChApiModal ChModalAssembly : public ChAssembly {
     /// Update the static correction mode if SetUseStaticCorrection(true),
     /// in case of external forces imposed on the internal bodies and nodes.
     void UpdateStaticCorrectionMode();
+
+    /// Compute PTAP = P_perp_0^T * A * P_perp_0 exploiting that P_perp_0 = I - U_locred_0 * Q_0 is a rank-6 update of the
+    /// identity (cost O(6 n^2) instead of O(n^3)).
+    void ComputePerpProjection(const ChMatrixDynamic<>& A, ChMatrixDynamic<>& PTAP) const;
+
+    /// Compute the constant matrix m_gravity_G, such that the gravity forces in the local frame F, for all boundary and
+    /// internal items, are m_gravity_G * (gravity in the local frame F).
+    void ComputeGravityLoadMatrix();
 
     /// Compute the modal M, R, K, Cq matrices, which are the tangent matrices used in the time stepper.
     void ComputeModalKRMmatricesGlobal(double Kfactor = 1.0, double Rfactor = 1.0, double Mfactor = 1.0);
@@ -931,6 +961,18 @@ class ChApiModal ChModalAssembly : public ChAssembly {
                                    ///< recomputed if the static correction is used
     ChMatrixDynamic<> PTRredP;     ///< intermediate matrix, = P_perp_0^T * R_red * P_perp_0, which might need to be
                                    ///< recomputed if the static correction is used
+    bool m_PTKredP_valid = false;  ///< false if PTKredP must be recomputed (K_red changed)
+    bool m_PTRredP_valid = false;  ///< false if PTRredP must be recomputed (R_red changed)
+
+    bool m_static_correction_dirty = false;  ///< true if Psi_Cor changed after the last update of the static correction
+                                             ///< blocks of M_red and K_red
+
+    ChVectorDynamic<> m_f_loc_last;             ///< local forces on the internal items used for the last static correction solve
+    double m_static_correction_rel_tol = 0;     ///< relative change of the forces below which the static correction mode is
+                                                ///< not recomputed (0: recompute unless the forces are exactly the same)
+
+    ChMatrixDynamic<> m_gravity_G;     ///< (n_B+n_I) x 3 matrix such that the local gravity forces = G * (local gravity)
+    bool m_gravity_G_valid = false;    ///< false if m_gravity_G must be recomputed
 
     ReductionType m_modal_reduction_type = ReductionType::CRAIG_BAMPTON;  ///< modal reduction method (default: Craig-Bampton)
 
@@ -940,6 +982,9 @@ class ChApiModal ChModalAssembly : public ChAssembly {
 
     bool m_internal_nodes_update = false;  ///< flag to indicate whether the internal nodes will update for
                                            ///< visualization/post-processing
+
+    bool m_internal_nodes_on_demand = false;  ///< if true, internal nodes are updated only by explicit calls to
+                                              ///< UpdateInternalState() (see SetInternalNodesUpdateOnDemand)
 
     bool m_modal_automatic_gravity = true;  ///< enable the automatic gravity load in the modal reduced state
 
