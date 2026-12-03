@@ -129,3 +129,4 @@ src/demos/python/DEMO_OUTPUT
 # be redistributed, so keep them out of the repository.
 contrib/docker/data/*
 !contrib/docker/data/.gitkeep
+.vs/
